@@ -2,6 +2,7 @@
 data/
 补材料上传归档/
 导出/
+备份/
 
 # Source workbooks and generated review files
 *.xlsx

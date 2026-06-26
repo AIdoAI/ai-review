@@ -14,15 +14,19 @@ from __future__ import annotations
 import base64
 import copy
 import datetime as dt
+import hashlib
 import html
+import hmac
 import json
 import mimetypes
 import os
 import re
+import secrets
 import socket
 import sys
 import threading
 import urllib.parse
+import zipfile
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -39,10 +43,15 @@ DEFAULT_SOURCE_WORKBOOK = BASE_DIR / "source.xlsx"
 DATA_DIR = BASE_DIR / "data"
 UPLOAD_DIR = BASE_DIR / "补材料上传归档"
 EXPORT_DIR = BASE_DIR / "导出"
+BACKUP_DIR = BASE_DIR / "备份"
 STATE_PATH = DATA_DIR / "state.json"
+SECRET_PATH = DATA_DIR / "session_secret.key"
 HOST = os.environ.get("AI_WORKBENCH_HOST", "127.0.0.1")
 DEFAULT_PORT = 8765
 MAX_UPLOAD_BYTES = 120 * 1024 * 1024
+SESSION_COOKIE = "ai_review_admin"
+SESSION_MAX_AGE_SECONDS = 12 * 60 * 60
+LOOKUP_ATTEMPTS: dict[str, list[float]] = {}
 
 MATERIAL_ORDER = {
     "M1": 1,
@@ -76,6 +85,17 @@ def safe_name(value: Any, max_len: int = 80) -> str:
     return (text or "未命名")[:max_len]
 
 
+def normalize_phone(value: Any) -> str:
+    return re.sub(r"\D+", "", str(value or ""))
+
+
+def mask_phone(value: Any) -> str:
+    digits = normalize_phone(value)
+    if len(digits) < 7:
+        return digits
+    return f"{digits[:3]}****{digits[-4:]}"
+
+
 def cell_text(value: Any) -> str:
     if value is None:
         return ""
@@ -84,19 +104,86 @@ def cell_text(value: Any) -> str:
     return str(value).strip()
 
 
+def app_config() -> dict[str, Any]:
+    if not CONFIG_PATH.exists():
+        return {}
+    try:
+        with CONFIG_PATH.open("r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
 def source_workbook_path() -> Path:
     env_path = os.environ.get("AI_WORKBENCH_SOURCE")
     if env_path:
         return Path(env_path).expanduser().resolve()
-    if CONFIG_PATH.exists():
-        try:
-            with CONFIG_PATH.open("r", encoding="utf-8") as f:
-                configured = json.load(f).get("source_workbook")
-            if configured:
-                return Path(configured).expanduser().resolve()
-        except Exception:
-            pass
+    configured = app_config().get("source_workbook")
+    if configured:
+        return Path(configured).expanduser().resolve()
     return DEFAULT_SOURCE_WORKBOOK
+
+
+def admin_password() -> str:
+    return os.environ.get("AI_WORKBENCH_ADMIN_PASSWORD") or str(app_config().get("admin_password", ""))
+
+
+def max_upload_bytes() -> int:
+    configured = os.environ.get("AI_WORKBENCH_MAX_UPLOAD_MB") or app_config().get("max_upload_mb")
+    try:
+        mb = int(configured)
+        if mb > 0:
+            return mb * 1024 * 1024
+    except Exception:
+        pass
+    return MAX_UPLOAD_BYTES
+
+
+def max_upload_mb() -> int:
+    return max_upload_bytes() // (1024 * 1024)
+
+
+def session_secret() -> str:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    if SECRET_PATH.exists():
+        return SECRET_PATH.read_text(encoding="utf-8").strip()
+    secret = secrets.token_urlsafe(48)
+    SECRET_PATH.write_text(secret, encoding="utf-8")
+    return secret
+
+
+def make_session_cookie(is_https: bool) -> str:
+    ts = str(int(dt.datetime.now().timestamp()))
+    sig = hmac.new(session_secret().encode("utf-8"), ts.encode("utf-8"), hashlib.sha256).hexdigest()
+    value = f"{ts}:{sig}"
+    attrs = [f"{SESSION_COOKIE}={value}", "Path=/", "HttpOnly", "SameSite=Lax", f"Max-Age={SESSION_MAX_AGE_SECONDS}"]
+    if is_https:
+        attrs.append("Secure")
+    return "; ".join(attrs)
+
+
+def clear_session_cookie() -> str:
+    return f"{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+
+
+def verify_session_cookie(cookie_header: str) -> bool:
+    cookies = {}
+    for part in (cookie_header or "").split(";"):
+        if "=" in part:
+            key, value = part.strip().split("=", 1)
+            cookies[key] = value
+    raw = cookies.get(SESSION_COOKIE, "")
+    if ":" not in raw:
+        return False
+    ts, sig = raw.split(":", 1)
+    expected = hmac.new(session_secret().encode("utf-8"), ts.encode("utf-8"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, sig):
+        return False
+    try:
+        age = int(dt.datetime.now().timestamp()) - int(ts)
+    except ValueError:
+        return False
+    return 0 <= age <= SESSION_MAX_AGE_SECONDS
 
 
 def read_sheet_records(wb, sheet_name: str) -> list[dict[str, str]]:
@@ -219,6 +306,7 @@ class Store:
         for task_id in self.tasks:
             if task_id not in state_tasks:
                 state_tasks[task_id] = {
+                    "upload_token": secrets.token_urlsafe(24),
                     "notify_status": "待通知",
                     "review_status": "待上传",
                     "admin_note": "",
@@ -226,6 +314,12 @@ class Store:
                     "uploads": [],
                     "history": [{"time": now_text(), "event": "创建补材料任务"}],
                 }
+                changed = True
+            elif not state_tasks[task_id].get("upload_token"):
+                state_tasks[task_id]["upload_token"] = secrets.token_urlsafe(24)
+                state_tasks[task_id].setdefault("history", []).append(
+                    {"time": now_text(), "event": "生成安全上传链接 token"}
+                )
                 changed = True
         if changed:
             write_json_atomic(STATE_PATH, self.state)
@@ -244,12 +338,46 @@ class Store:
                 "applicant_note": state.get("applicant_note", ""),
                 "uploads": state.get("uploads", []),
                 "history": state.get("history", []),
+                "upload_token": state.get("upload_token", ""),
             }
         )
         return merged
 
     def all_tasks(self) -> list[dict[str, Any]]:
         return [self.merged_task(task_id) for task_id in self.tasks if self.merged_task(task_id)]
+
+    def valid_upload_token(self, task_id: str, token: str) -> bool:
+        state = self.state.get("tasks", {}).get(task_id, {})
+        saved = str(state.get("upload_token", ""))
+        return bool(saved and token and hmac.compare_digest(saved, token))
+
+    def upload_url(self, task_id: str, base_url: str) -> str:
+        state = self.state.get("tasks", {}).get(task_id, {})
+        token = urllib.parse.quote(str(state.get("upload_token", "")))
+        return f"{base_url}/task/{urllib.parse.quote(task_id)}?token={token}"
+
+    def lookup_by_phone(self, phone: str, base_url: str) -> list[dict[str, Any]]:
+        normalized = normalize_phone(phone)
+        if len(normalized) < 7:
+            return []
+        results = []
+        for task in self.all_tasks():
+            if normalize_phone(task.get("contact_phone")) != normalized:
+                continue
+            results.append(
+                {
+                    "id": task["id"],
+                    "project_name": task["project_name"],
+                    "company": task["company"],
+                    "contact_name": task["contact_name"],
+                    "contact_phone_masked": mask_phone(task.get("contact_phone")),
+                    "missing_summary": task["missing_summary"],
+                    "review_status": task["review_status"],
+                    "upload_count": len(task["uploads"]),
+                    "upload_url": self.upload_url(task["id"], base_url),
+                }
+            )
+        return results
 
     def update_status(self, task_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
         with self.lock:
@@ -274,8 +402,8 @@ class Store:
             if not task:
                 raise ValueError("任务不存在")
             raw = base64.b64decode(content_b64, validate=True)
-            if len(raw) > MAX_UPLOAD_BYTES:
-                raise ValueError("文件过大")
+            if len(raw) > max_upload_bytes():
+                raise ValueError(f"文件过大，单个文件上限为 {max_upload_mb()} MB")
 
             material = next(
                 (m for m in task["materials"] if m["code"] == material_code),
@@ -366,7 +494,7 @@ class Store:
                     "；".join(upload_codes),
                     task["admin_note"],
                     task["applicant_note"],
-                    f"{base_url}/task/{urllib.parse.quote(task['id'])}",
+                    self.upload_url(task["id"], base_url),
                     task["call_script"],
                     task["review_original"],
                     task["source_file"],
@@ -420,6 +548,83 @@ class Store:
         wb.save(output)
         return output
 
+    def export_sms_xlsx(self, base_url: str) -> Path:
+        tasks = self.all_tasks()
+        EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+        output = EXPORT_DIR / f"短信发送清单_{dt.datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "短信发送清单"
+        headers = [
+            "参赛用户编号",
+            "联系人姓名",
+            "联系人手机",
+            "项目名称",
+            "申报单位",
+            "缺失材料项",
+            "专属上传链接",
+            "公共入口",
+            "短信内容_专属链接",
+            "短信内容_公共入口",
+        ]
+        ws.append(headers)
+        public_url = f"{base_url}/submit"
+        for task in tasks:
+            direct_url = self.upload_url(task["id"], base_url)
+            project = task["project_name"]
+            missing = task["missing_summary"]
+            direct_msg = (
+                f"【AI预审】您申报的《{project}》需补充材料：{missing}。"
+                f"请点击链接上传：{direct_url}"
+            )
+            public_msg = (
+                f"【AI预审】您申报的项目需补充材料，请打开链接并输入申报联系人手机号查询上传：{public_url}"
+            )
+            ws.append(
+                [
+                    task["id"],
+                    task["contact_name"],
+                    task["contact_phone"],
+                    project,
+                    task["company"],
+                    missing,
+                    direct_url,
+                    public_url,
+                    direct_msg,
+                    public_msg,
+                ]
+            )
+
+        ws.freeze_panes = "A2"
+        for cell in ws[1]:
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor="2F5597")
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+        widths = [12, 12, 16, 34, 34, 36, 52, 32, 64, 52]
+        for idx, width in enumerate(widths, 1):
+            ws.column_dimensions[get_column_letter(idx)].width = width
+        for row in ws.iter_rows():
+            for cell in row:
+                cell.alignment = Alignment(vertical="top", wrap_text=True)
+
+        wb.save(output)
+        return output
+
+    def create_backup(self) -> Path:
+        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        output = BACKUP_DIR / f"补材料工作台_备份_{dt.datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
+        with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            if STATE_PATH.exists():
+                zf.write(STATE_PATH, STATE_PATH.relative_to(BASE_DIR).as_posix())
+            for root in [UPLOAD_DIR, EXPORT_DIR]:
+                if not root.exists():
+                    continue
+                for file_path in root.rglob("*"):
+                    if file_path.is_file():
+                        zf.write(file_path, file_path.relative_to(BASE_DIR).as_posix())
+        return output
+
 
 STORE = Store()
 
@@ -447,7 +652,69 @@ th{background:#f0f4f8;color:#46596f;font-weight:700;position:sticky;top:56px;z-i
 .task-head{display:grid;grid-template-columns:1.3fr .7fr;gap:14px}.materials{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px}
 .material{border:1px solid #dde3ea;border-radius:8px;padding:13px;background:#fff}.material h3{margin:0 0 8px;font-size:16px}
 .upload-list{margin-top:8px;padding-left:18px}.small{font-size:12px}.hidden{display:none}.notice{background:#eef7ff;border:1px solid #bddcff;border-radius:8px;padding:12px}
+.login{max-width:420px;margin:12vh auto;background:#fff;border:1px solid #dde3ea;border-radius:8px;padding:24px}
 @media(max-width:860px){.grid{grid-template-columns:repeat(2,1fr)}.filters{grid-template-columns:1fr}.task-head{grid-template-columns:1fr}th{position:static}.top{position:static;align-items:flex-start;flex-direction:column}}
+"""
+
+LOGIN_HTML = """
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>工作台登录</title><style>__STYLE__</style></head>
+<body>
+<div class="login">
+  <h2 style="margin-top:0">AI预审补材料工作台</h2>
+  <p class="muted">请输入后台密码。</p>
+  <input id="password" type="password" placeholder="后台密码" onkeydown="if(event.key==='Enter') login()">
+  <div style="margin-top:12px"><button class="btn primary" onclick="login()">登录</button></div>
+  <p id="msg" class="small muted"></p>
+</div>
+<script>
+async function login(){
+  const msg=document.getElementById('msg');
+  msg.textContent='正在登录...';
+  const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:document.getElementById('password').value})});
+  if(r.ok){location.href='/'; return;}
+  msg.textContent='密码不正确';
+}
+</script>
+</body></html>
+"""
+
+SUBMIT_HTML = """
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>补充材料入口</title><style>__STYLE__</style></head>
+<body>
+<div class="top"><div class="brand">补充材料入口</div></div>
+<div class="wrap">
+  <div class="panel" style="max-width:720px;margin:0 auto 14px">
+    <h2 style="margin-top:0">查询待补材料项目</h2>
+    <p class="muted">请输入申报联系人手机号，系统会显示该手机号对应的待补材料项目。</p>
+    <div style="display:grid;grid-template-columns:1fr 120px;gap:10px">
+      <input id="phone" inputmode="tel" placeholder="联系人手机号" onkeydown="if(event.key==='Enter') lookup()">
+      <button class="btn primary" onclick="lookup()">查询</button>
+    </div>
+    <p class="small muted">后续可在这里增加短信验证码。当前临时版请不要把入口广泛公开。</p>
+  </div>
+  <div id="result" style="max-width:900px;margin:0 auto"></div>
+</div>
+<script>
+function escapeHtml(s){return String(s??'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));}
+async function lookup(){
+  const result=document.getElementById('result');
+  result.innerHTML='<div class="panel muted">正在查询...</div>';
+  const r=await fetch('/api/lookup-phone',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({phone:document.getElementById('phone').value})});
+  const data=await r.json().catch(()=>({error:'查询失败'}));
+  if(!r.ok){result.innerHTML=`<div class="panel">${escapeHtml(data.error||'查询失败')}</div>`; return;}
+  if(!data.tasks.length){result.innerHTML='<div class="panel">没有查到该手机号对应的待补材料项目。请确认手机号是否为申报联系人手机。</div>'; return;}
+  result.innerHTML=data.tasks.map(t=>`<div class="panel">
+    <h3 style="margin:0 0 8px">${escapeHtml(t.project_name)}</h3>
+    <div class="muted">${escapeHtml(t.company)}｜编号 ${escapeHtml(t.id)}｜${escapeHtml(t.contact_phone_masked)}</div>
+    <p><b>需补材料：</b>${escapeHtml(t.missing_summary)}</p>
+    <p class="small muted">当前状态：${escapeHtml(t.review_status)}；已上传 ${t.upload_count} 个文件</p>
+    <a class="btn primary" href="${t.upload_url}">进入上传页面</a>
+  </div>`).join('');
+}
+</script>
+</body></html>
 """
 
 
@@ -458,6 +725,9 @@ ADMIN_HTML = """
 <div class="top"><div class="brand">AI预审补材料工作台</div><div class="nav">
 <button class="btn" onclick="reload()">刷新</button>
 <button class="btn primary" onclick="exportXlsx()">导出复核表</button>
+<button class="btn primary" onclick="exportSms()">导出短信清单</button>
+<button class="btn good" onclick="backupNow()">生成备份</button>
+<button class="btn" onclick="logout()">退出</button>
 </div></div>
 <div class="wrap">
   <div class="grid" id="stats"></div>
@@ -505,7 +775,7 @@ function render(){
   ];
   document.getElementById('stats').innerHTML=stats.map(s=>`<div class="stat"><div class="n">${s[1]}</div><div class="t">${s[0]}</div></div>`).join('');
   document.getElementById('tbody').innerHTML=rows.map(t=>{
-    const link=`${base}/task/${encodeURIComponent(t.id)}`;
+    const link=t.upload_url;
     return `<tr>
       <td class="mono">${escapeHtml(t.id)}</td>
       <td>${badge(t.priority)}</td>
@@ -529,6 +799,9 @@ async function setStatus(id, notify, review){
 }
 async function copyText(text){await navigator.clipboard.writeText(text); alert('已复制链接');}
 async function exportXlsx(){const r=await api('/api/export',{method:'POST'}); location.href=r.download_url;}
+async function exportSms(){const r=await api('/api/export-sms',{method:'POST'}); location.href=r.download_url;}
+async function backupNow(){const r=await api('/api/backup',{method:'POST'}); location.href=r.download_url;}
+async function logout(){await api('/api/logout',{method:'POST'}); location.href='/login';}
 reload();
 </script></body></html>
 """
@@ -544,11 +817,12 @@ TASK_HTML = """
 </div>
 <script>
 const TASK_ID="__TASK_ID__";
+const TOKEN=new URLSearchParams(location.search).get('token') || '';
 let TASK=null;
 async function api(path, opts){const r=await fetch(path, opts); if(!r.ok) throw new Error(await r.text()); return await r.json();}
 function escapeHtml(s){return String(s??'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));}
 function uploadsFor(code){return TASK.uploads.filter(u=>u.material_code===code)}
-async function load(){TASK=await api(`/api/task/${encodeURIComponent(TASK_ID)}`); render();}
+async function load(){TASK=await api(`/api/task/${encodeURIComponent(TASK_ID)}?token=${encodeURIComponent(TOKEN)}`); render();}
 function render(){
   document.getElementById('root').innerHTML=`
   <div class="task-head">
@@ -598,14 +872,15 @@ async function uploadFiles(code){
   const input=document.getElementById(`file_${code}`);
   if(!input.files.length){alert('请先选择文件'); return;}
   for(const file of input.files){
+    if(file.size > __MAX_UPLOAD_BYTES__){alert(`单个文件不能超过 __MAX_UPLOAD_MB__ MB：${file.name}`); return;}
     const content_base64=await fileToB64(file);
-    await api('/api/upload',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({task_id:TASK_ID,material_code:code,filename:file.name,content_base64})});
+    await api('/api/upload',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({task_id:TASK_ID,token:TOKEN,material_code:code,filename:file.name,content_base64})});
   }
   alert('上传完成');
   await load();
 }
 async function saveNote(){
-  await api(`/api/task/${encodeURIComponent(TASK_ID)}/status`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({applicant_note:document.getElementById('appnote').value})});
+  await api(`/api/task/${encodeURIComponent(TASK_ID)}/status`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:TOKEN,applicant_note:document.getElementById('appnote').value})});
   alert('已保存');
   await load();
 }
@@ -634,12 +909,60 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(content)
 
-    def send_json(self, value: Any, status: int = 200) -> None:
-        self.send_bytes(json_bytes(value), "application/json; charset=utf-8", status)
+    def send_json(self, value: Any, status: int = 200, headers: dict[str, str] | None = None) -> None:
+        self.send_bytes(json_bytes(value), "application/json; charset=utf-8", status, headers)
+
+    def redirect(self, target: str) -> None:
+        self.send_response(302)
+        self.send_header("Location", target)
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+    def is_https(self) -> bool:
+        return self.headers.get("X-Forwarded-Proto", "").lower() == "https"
+
+    def base_url(self) -> str:
+        proto = "https" if self.is_https() else "http"
+        return f"{proto}://{self.headers.get('Host', f'{HOST}:{DEFAULT_PORT}')}"
+
+    def is_admin(self) -> bool:
+        return verify_session_cookie(self.headers.get("Cookie", ""))
+
+    def require_admin(self) -> bool:
+        if self.is_admin():
+            return True
+        self.send_json({"error": "需要后台登录"}, 401)
+        return False
+
+    def public_task(self, task: dict[str, Any]) -> dict[str, Any]:
+        public = copy.deepcopy(task)
+        public.pop("upload_token", None)
+        return public
+
+    def client_ip(self) -> str:
+        forwarded = self.headers.get("X-Forwarded-For", "")
+        if forwarded:
+            return forwarded.split(",", 1)[0].strip()
+        return self.client_address[0] if self.client_address else "unknown"
+
+    def allow_lookup(self) -> bool:
+        ip = self.client_ip()
+        now = dt.datetime.now().timestamp()
+        recent = [t for t in LOOKUP_ATTEMPTS.get(ip, []) if now - t < 300]
+        if len(recent) >= 20:
+            LOOKUP_ATTEMPTS[ip] = recent
+            return False
+        recent.append(now)
+        LOOKUP_ATTEMPTS[ip] = recent
+        return True
+
+    def task_token_from_request(self, parsed) -> str:
+        query = urllib.parse.parse_qs(parsed.query)
+        return str((query.get("token") or [""])[0])
 
     def read_json_body(self) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0") or "0")
-        if length > MAX_UPLOAD_BYTES * 2:
+        if length > max_upload_bytes() * 2:
             raise ValueError("请求体过大")
         body = self.rfile.read(length)
         if not body:
@@ -650,26 +973,62 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = urllib.parse.unquote(parsed.path)
         try:
-            if path == "/":
+            if path == "/login":
+                if self.is_admin():
+                    self.redirect("/")
+                    return
+                page = LOGIN_HTML.replace("__STYLE__", STYLE)
+                self.send_bytes(page.encode("utf-8"), "text/html; charset=utf-8")
+            elif path == "/submit":
+                page = SUBMIT_HTML.replace("__STYLE__", STYLE)
+                self.send_bytes(page.encode("utf-8"), "text/html; charset=utf-8")
+            elif path == "/":
+                if not self.is_admin():
+                    self.redirect("/login")
+                    return
                 page = ADMIN_HTML.replace("__STYLE__", STYLE)
                 self.send_bytes(page.encode("utf-8"), "text/html; charset=utf-8")
             elif path.startswith("/task/"):
                 task_id = path.split("/", 2)[2]
-                if not STORE.merged_task(task_id):
+                task = STORE.merged_task(task_id)
+                if not task:
                     self.send_json({"error": "任务不存在"}, 404)
                     return
-                page = TASK_HTML.replace("__STYLE__", STYLE).replace("__TASK_ID__", html.escape(task_id, quote=True))
+                token = self.task_token_from_request(parsed)
+                if not self.is_admin() and not STORE.valid_upload_token(task_id, token):
+                    self.send_json({"error": "上传链接无效或已被截断，请使用客服发送的完整链接。"}, 403)
+                    return
+                page = (
+                    TASK_HTML.replace("__STYLE__", STYLE)
+                    .replace("__TASK_ID__", html.escape(task_id, quote=True))
+                    .replace("__MAX_UPLOAD_BYTES__", str(max_upload_bytes()))
+                    .replace("__MAX_UPLOAD_MB__", str(max_upload_mb()))
+                )
                 self.send_bytes(page.encode("utf-8"), "text/html; charset=utf-8")
             elif path == "/api/tasks":
-                self.send_json({"tasks": STORE.all_tasks()})
+                if not self.require_admin():
+                    return
+                tasks = STORE.all_tasks()
+                for task in tasks:
+                    task["upload_url"] = STORE.upload_url(task["id"], self.base_url())
+                    task.pop("upload_token", None)
+                self.send_json({"tasks": tasks})
             elif path.startswith("/api/task/"):
                 task_id = path.split("/", 3)[3]
                 task = STORE.merged_task(task_id)
                 if not task:
                     self.send_json({"error": "任务不存在"}, 404)
                     return
-                self.send_json(task)
-            elif path.startswith("/补材料上传归档/") or path.startswith("/导出/"):
+                token = self.task_token_from_request(parsed)
+                if self.is_admin():
+                    self.send_json(task)
+                elif STORE.valid_upload_token(task_id, token):
+                    self.send_json(self.public_task(task))
+                else:
+                    self.send_json({"error": "上传链接无效或已被截断，请使用客服发送的完整链接。"}, 403)
+            elif path.startswith("/补材料上传归档/") or path.startswith("/导出/") or path.startswith("/备份/"):
+                if not self.require_admin():
+                    return
                 file_path = (BASE_DIR / path.lstrip("/")).resolve()
                 if BASE_DIR not in file_path.parents and file_path != BASE_DIR:
                     self.send_json({"error": "非法路径"}, 403)
@@ -689,9 +1048,31 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.unquote(parsed.path)
         try:
             body = self.read_json_body()
-            if path == "/api/upload":
+            if path == "/api/login":
+                configured_password = admin_password()
+                if not configured_password:
+                    self.send_json({"error": "未配置后台密码"}, 500)
+                    return
+                if hmac.compare_digest(str(body.get("password", "")), configured_password):
+                    self.send_json({"ok": True}, headers={"Set-Cookie": make_session_cookie(self.is_https())})
+                else:
+                    self.send_json({"error": "密码不正确"}, 401)
+            elif path == "/api/logout":
+                self.send_json({"ok": True}, headers={"Set-Cookie": clear_session_cookie()})
+            elif path == "/api/lookup-phone":
+                if not self.allow_lookup():
+                    self.send_json({"error": "查询过于频繁，请稍后再试。"}, 429)
+                    return
+                results = STORE.lookup_by_phone(str(body.get("phone", "")), self.base_url())
+                self.send_json({"ok": True, "tasks": results})
+            elif path == "/api/upload":
+                task_id = str(body.get("task_id", ""))
+                token = str(body.get("token", ""))
+                if not self.is_admin() and not STORE.valid_upload_token(task_id, token):
+                    self.send_json({"error": "上传链接无效或已被截断，请使用客服发送的完整链接。"}, 403)
+                    return
                 record = STORE.add_upload(
-                    str(body.get("task_id", "")),
+                    task_id,
                     str(body.get("material_code", "")),
                     str(body.get("filename", "")),
                     str(body.get("content_base64", "")),
@@ -699,14 +1080,33 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"ok": True, "upload": record})
             elif path.startswith("/api/task/") and path.endswith("/status"):
                 task_id = path.split("/", 3)[3].rsplit("/", 1)[0]
-                task = STORE.update_status(task_id, body)
+                if self.is_admin():
+                    allowed_updates = body
+                elif STORE.valid_upload_token(task_id, str(body.get("token", ""))):
+                    allowed_updates = {"applicant_note": body.get("applicant_note", "")}
+                else:
+                    self.send_json({"error": "上传链接无效或已被截断，请使用客服发送的完整链接。"}, 403)
+                    return
+                task = STORE.update_status(task_id, allowed_updates)
                 if not task:
                     self.send_json({"error": "任务不存在"}, 404)
                     return
                 self.send_json({"ok": True, "task": task})
             elif path == "/api/export":
-                base_url = f"http://{self.headers.get('Host', f'{HOST}:{DEFAULT_PORT}')}"
+                if not self.require_admin():
+                    return
+                base_url = self.base_url()
                 output = STORE.export_xlsx(base_url)
+                self.send_json({"ok": True, "download_url": "/" + output.relative_to(BASE_DIR).as_posix(), "path": str(output)})
+            elif path == "/api/export-sms":
+                if not self.require_admin():
+                    return
+                output = STORE.export_sms_xlsx(self.base_url())
+                self.send_json({"ok": True, "download_url": "/" + output.relative_to(BASE_DIR).as_posix(), "path": str(output)})
+            elif path == "/api/backup":
+                if not self.require_admin():
+                    return
+                output = STORE.create_backup()
                 self.send_json({"ok": True, "download_url": "/" + output.relative_to(BASE_DIR).as_posix(), "path": str(output)})
             else:
                 self.send_json({"error": "not found"}, 404)
