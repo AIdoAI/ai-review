@@ -1,0 +1,20 @@
+# Local runtime data
+data/
+补材料上传归档/
+导出/
+
+# Source workbooks and generated review files
+*.xlsx
+*.xls
+*.csv
+*.zip
+
+# Local Python/cache/system files
+__pycache__/
+*.pyc
+.DS_Store
+
+# Local environment files
+.env
+config.local.json
+*.log
